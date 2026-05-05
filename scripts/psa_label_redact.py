@@ -4,6 +4,7 @@
 Policy: fixed baseline + micro-adjustment.
 - with_bg: 1620x1620 baseline, then bounded search.
 - no_bg: 987x1620 baseline by ratio, then bounded search.
+- snkrdunk: 1140x1916 baseline by ratio, then bounded search.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 from typing import Iterable
+import csv
 
 
 def require_deps():
@@ -32,6 +34,13 @@ WITH_BG_NUM_BASE = (961, 271, 1195, 308)
 NO_BG_BAR_BASE = (133, 264, 350, 311)
 NO_BG_NUM_BASE = (654, 268, 853, 311)
 
+# snkrdunk baseline (1140x1916) -> ratio
+# Derived from manual alignment on:
+# MEGA Gengar ex SAR [M2a 240/193] used listing image.
+# Common rule: move only left blur area 10px downward.
+SNKR_BAR_BASE = (130, 290, 381, 345)
+SNKR_NUM_BASE = (771, 286, 1001, 337)
+
 
 def clamp(rect: tuple[int, int, int, int], w: int, h: int) -> tuple[int, int, int, int]:
     x1, y1, x2, y2 = rect
@@ -50,12 +59,60 @@ def no_bg_rects(w: int, h: int) -> tuple[tuple[int, int, int, int], tuple[int, i
     return b, n
 
 
+def snkr_rects(w: int, h: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    bx1, by1, bx2, by2 = SNKR_BAR_BASE
+    nx1, ny1, nx2, ny2 = SNKR_NUM_BASE
+    b = (int(bx1 / 1140 * w), int(by1 / 1916 * h), int(bx2 / 1140 * w), int(by2 / 1916 * h))
+    n = (int(nx1 / 1140 * w), int(ny1 / 1916 * h), int(nx2 / 1140 * w), int(ny2 / 1916 * h))
+    return b, n
+
+
 def with_bg_rects(w: int, h: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
     bx1, by1, bx2, by2 = WITH_BG_BAR_BASE
     nx1, ny1, nx2, ny2 = WITH_BG_NUM_BASE
     b = (int(bx1 / 1620 * w), int(by1 / 1620 * h), int(bx2 / 1620 * w), int(by2 / 1620 * h))
     n = (int(nx1 / 1620 * w), int(ny1 / 1620 * h), int(nx2 / 1620 * w), int(ny2 / 1620 * h))
     return b, n
+
+
+def infer_source_profile(path: Path, profile_map: dict[str, str]) -> str:
+    # Highest priority: explicit profile mapping supplied by caller.
+    if path.name in profile_map:
+        return profile_map[path.name]
+
+    # TCGSTORE outputs are named like 5-digit IDs (e.g. 02438_*.jpg/.png).
+    # Keep original TCGSTORE baselines unchanged. Non 5-digit files are treated
+    # as SNKRDUNK profile, then AI micro-adjust is applied in both cases.
+    stem = path.stem
+    prefix = stem.split("_", 1)[0]
+    if len(prefix) == 5 and prefix.isdigit():
+        return "tcgstore"
+    return "snkrdunk"
+
+
+def load_profile_map(path: str) -> dict[str, str]:
+    # TSV/CSV format:
+    #   filename<TAB>profile
+    # profile: tcgstore | snkrdunk
+    if not path:
+        return {}
+
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f"profile map file not found: {path}")
+
+    raw = p.read_text(encoding="utf-8")
+    delim = "\t" if "\t" in raw else ","
+    out: dict[str, str] = {}
+    for row in csv.reader(raw.splitlines(), delimiter=delim):
+        if len(row) < 2:
+            continue
+        name = row[0].strip()
+        prof = row[1].strip().lower()
+        if not name or prof not in {"tcgstore", "snkrdunk"}:
+            continue
+        out[name] = prof
+    return out
 
 
 def tune_rect(gray, base: tuple[int, int, int, int], *, dx_max: int, dy_max: int, mode: str):
@@ -99,7 +156,7 @@ def blur_rects(img, rects: Iterable[tuple[int, int, int, int]], radius: int):
         img.paste(patch, (x1, y1, x2, y2))
 
 
-def process_one(path: Path, variant: str, radius: int):
+def process_one(path: Path, variant: str, radius: int, profile_map: dict[str, str]):
     import numpy as np
     from PIL import Image
 
@@ -107,18 +164,29 @@ def process_one(path: Path, variant: str, radius: int):
     gray = np.array(img.convert("L"))
     w, h = img.size
 
-    if variant == "with_bg":
-        b0, n0 = with_bg_rects(w, h)
+    profile = infer_source_profile(path, profile_map)
+    if profile == "snkrdunk":
+        b0, n0 = snkr_rects(w, h)
     else:
-        b0, n0 = no_bg_rects(w, h)
+        if variant == "with_bg":
+            b0, n0 = with_bg_rects(w, h)
+        else:
+            b0, n0 = no_bg_rects(w, h)
 
-    b = tune_rect(gray, b0, dx_max=28, dy_max=14, mode="barcode")
-    n = tune_rect(gray, n0, dx_max=35, dy_max=12, mode="number")
+    # SNKRDUNK often has slightly different crop/label offset.
+    if profile == "snkrdunk":
+        b = tune_rect(gray, b0, dx_max=42, dy_max=22, mode="barcode")
+        n = tune_rect(gray, n0, dx_max=48, dy_max=20, mode="number")
+        bx_lim, by_lim = 60, 30
+    else:
+        b = tune_rect(gray, b0, dx_max=28, dy_max=14, mode="barcode")
+        n = tune_rect(gray, n0, dx_max=35, dy_max=12, mode="number")
+        bx_lim, by_lim = 40, 18
 
     # Keep micro-adjust bounded
-    if abs(b[0] - b0[0]) > 40 or abs(b[1] - b0[1]) > 18:
+    if abs(b[0] - b0[0]) > bx_lim or abs(b[1] - b0[1]) > by_lim:
         b = clamp(b0, w, h)
-    if abs(n[0] - n0[0]) > 40 or abs(n[1] - n0[1]) > 18:
+    if abs(n[0] - n0[0]) > bx_lim or abs(n[1] - n0[1]) > by_lim:
         n = clamp(n0, w, h)
 
     blur_rects(img, [b, n], radius=radius)
@@ -151,7 +219,13 @@ def main():
     p.add_argument("--mode", choices=["check", "apply"], default="apply")
     p.add_argument("--files", default="", help="comma-separated filenames to process only specific files")
     p.add_argument("--radius", type=int, default=6)
+    p.add_argument(
+        "--profile-map",
+        default="",
+        help="optional TSV/CSV mapping: filename,profile (profile: tcgstore|snkrdunk)",
+    )
     args = p.parse_args()
+    profile_map = load_profile_map(args.profile_map)
 
     with_bg_dir = Path(args.with_bg_dir)
     no_bg_dir = Path(args.no_bg_dir)
@@ -174,7 +248,7 @@ def main():
     ng = 0
     for pth in with_bg_files:
         try:
-            process_one(pth, "with_bg", args.radius)
+            process_one(pth, "with_bg", args.radius, profile_map)
             ok += 1
             print("OK", pth)
         except Exception as e:
@@ -183,7 +257,7 @@ def main():
 
     for pth in no_bg_files:
         try:
-            process_one(pth, "no_bg", args.radius)
+            process_one(pth, "no_bg", args.radius, profile_map)
             ok += 1
             print("OK", pth)
         except Exception as e:
